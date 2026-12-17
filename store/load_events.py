@@ -25,9 +25,9 @@ load_dotenv()
 
 import psycopg
 
-from drain3 import TemplateMiner
-from drain3.file_persistence import FilePersistence
-from drain3.template_miner_config import TemplateMinerConfig
+from drain3 import TemplateMiner # type: ignore
+from drain3.file_persistence import FilePersistence # type: ignore
+from drain3.template_miner_config import TemplateMinerConfig # type: ignore
 
 
 # ---------- event_uid ----------
