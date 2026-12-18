@@ -1,6 +1,6 @@
 # Home Assistant Security Simulation — Project Report
 
-**Status:** Phase 1 complete — event store built, loaded, and verified  
+**Status:** Phase 2 - part 1 complete — event store + registry built, loaded, and verified  
 **Date:** December 2026  
 **Project:** Detection of synthetic attacks against a smart home (Red/Blue/evaluator simulation)
 
