@@ -890,7 +890,6 @@ def main():
     )
     ap.add_argument("root", help="corpus root directory")
     ap.add_argument("--out-txt", default="registry_verification.txt")
-    ap.add_argument("--out-json", default="registry_verification.json")
     ap.add_argument("--limit", type=int, default=0,
                     help="smoke test: first N days only")
     ap.add_argument("--skip-events", action="store_true",
@@ -1008,29 +1007,7 @@ def main():
     with open(args.out_txt, "w", encoding="utf-8") as f:
         f.write(report.text())
 
-    summary = {
-        "corpus": str(root),
-        "days": len(days_sorted),
-        "mode": "skip_events" if args.skip_events else "full",
-        "json_eid_union": len(json_union),
-        "event_union": len(events_data["event_entity_ids"]),
-        "in_both": len(in_both),
-        "only_json": len(only_json),
-        "only_events": len(only_events),
-        "renamed_uids": len(renamed_uids),
-        "reused_eids": len(reused_eids),
-        "registry_update_events_total": len(events_data["registry_updates"]),
-        "device_field_changes": {f: len(c) for f, c in device_changes.items()},
-        "devices_added": len(devices_added),
-        "devices_removed": len(devices_removed),
-        "hidden_changes": len(hidden_changes),
-    }
-    with open(args.out_json, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
     print(f"\nReport: {args.out_txt}", file=sys.stderr)
-    print(f"JSON:   {args.out_json}", file=sys.stderr)
-
 
 if __name__ == "__main__":
     main()
