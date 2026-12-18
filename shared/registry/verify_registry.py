@@ -44,6 +44,8 @@ Usage
 Outputs
 -------
     registry_verification.txt   — human-readable report
+    registry_verification.json  — machine-readable summary   ← remove this line
+
 """
 
 import argparse
