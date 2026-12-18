@@ -581,4 +581,296 @@ Full aggregate (GROUP BY event_type):                        several seconds (do
 
 ---
 
-*End of report.*
+Here's what to append to `REPORT.md` (the Phase 1 document). It goes **after §10 (Appendix)** and doesn't touch anything above it. Format is consistent with the existing document.
+
+---
+
+## 11. Phase 2 — The shared model (full plan)
+
+The shared model is **built once, from the full corpus, and treated as immutable**. It provides Red and Blue with environmental knowledge (what the home contains, what normal activity looks like, how events relate) — not a live memory that updates during the simulation.
+
+It has two categories of components:
+
+### 11.1 Deterministic facts (Phase 2)
+
+| Component | Tables | Built from |
+|---|---|---|
+| **Registry** | `registry_areas`, `registry_devices`, `registry_entities` | 34 JSON snapshots + events |
+| **Template tables** | `entity_templates`, `template_samples` | events (13.75M rows) |
+| **Behavioral baselines** | `entity_activity`, `entity_hourly_baseline`, `entity_state_distribution`, `entity_interarrival` | events |
+| **Novelty** | `novelty_service_calls`, `novelty_users`, `novelty_origins`, `novelty_platforms` | events + registry |
+| **Entity cards** | `entity_cards` (JSONB per entity) | registry + baselines + novelty |
+| **Causal graph** | `causal_edges`, `causal_entity_edges` | events (`ctx_parent_id` → `ctx_id`, ~20,409 edges) |
+| **Lag graph** | `lag_edges` | events (time-shifted null model) |
+| **Routine graph** | `routine_edges` | events + areas (area-level sequences, idle gaps) |
+
+### 11.2 Learned models (Phase 3)
+
+| Component | Model type | Purpose |
+|---|---|---|
+| Density estimator | KDE per entity | Surprisal for stealth levels |
+| Lag edges (v2) | Hawkes point process | Statistical replacement for ratio threshold |
+| Sequence anomaly | Small transformer | Blue's perplexity-based detection score |
+| State forecaster | LSTM/TCN per domain | Blue's deviation from expected value |
+| State value sampler | Diffusion / categorical | Red's realistic value generation |
+| Attack pattern library | Small classifier / embedder | Red's scenario suggestions |
+| Graph embeddings | node2vec/GraphSAGE | Blue's structural anomaly detection |
+
+The boundary: **deterministic for structure and facts, learned for distributions and rankings, LLM for semantic reasoning**. A model is added when a deterministic rule is not expressive enough — not preemptively.
+
+The `ml_models` table (schema created in Phase 2, empty) registers: `model_id`, `name`, `model_type`, `role`, `component`, `path`, `version`, `training_hash`, `hyperparams`, `metrics`, `frozen=true`. Like the rest of the shared model: **immutable**. Retraining creates a new version; doesn't overwrite.
+
+---
+
+## 12. Phase 2 — Registry (first piece built)
+
+### 12.1 Data sources
+
+The corpus contains three files per day:
+
+| File | Content | Use |
+|---|---|---|
+| `events-YYYY-MM-DD.jsonl` | ~400k events/day | Already loaded into `events` (§6) |
+| `devices-YYYY-MM-DD.json` | HA registry snapshot | Primary source for registry tables |
+| `devices-YYYY-MM-DD.csv` | Same data, flat CSV | Ignored — redundant with JSON (identical headers/values) |
+
+Each JSON snapshot contains:
+- `generated_at` — ISO timestamp of when the snapshot was taken (variable time-of-day: 20:43–22:36)
+- `ha_version` — HA version
+- `counts` — reported counts (see §12.2 — ignored)
+- `areas` — 18 area_id → name pairs
+- `devices` — 186 devices, each with `device_id`, metadata, and nested `entities[]`
+
+34 daily snapshots span the same window as the events: 2026-10-18 → 2026-11-20.
+
+### 12.2 Data quality findings
+
+Before building, a comprehensive verification ran (`verify_registry.py`, §12.6). Key findings:
+
+**`counts` block is not trustworthy.** `counts.entities` claims 3,362–3,372; the actual entity list has 3,119–3,132. Off by ~230, varies day-to-day. We trust the entity list, not the claim.
+
+**CSV is redundant.** Header mirrors JSON fields exactly. Skip.
+
+**No renames across the corpus.** `unique_id` maps 1:1 to `entity_id` across all 34 days (0 uid→multi-eid, 0 eid→multi-uid). `entity_id` is stable — safe as primary key.
+
+**Silent entities = disabled.** 1,231 entities in JSON never emit events. 1,231/1,231 are `disabled=true` (100%), and 1,231/1,250 disabled entities are silent (98.5%). The 19 "anomalies" (disabled but emitting) each emitted 1 `entity_registry_updated` event on 2026-11-07 only — HA maintenance, not real activity.
+
+**286 entities in events but not in JSON.** Domain breakdown: 160 sensors, 38 updates, 31 binary_sensors, 17 input_numbers, 12 automations, etc. These need registry entries too — built with `source='inferred_from_events'`.
+
+**JSON diffs and `entity_registry_updated` describe different fields.** V7 cross-check: 58 JSON-diff changes vs 1,007 registry_updated events, ~5% field overlap. Registry_updated covers `original_name`, `capabilities`, `supported_features`, `options` — fields the JSON diff doesn't track. JSON diff covers `name` and `entity_category` — fields registry_updated doesn't track. Complementary, not redundant. **JSON snapshot is the primary versioning source; registry_updated is a separate timeline for Blue.**
+
+**Device fields DO change.** `sw_version` (113 changes — firmware updates on Oct 24, Nov 6/11/14), `manufacturer` (11 — Tuya → HOBEIAN/Girier on Nov 8), `model_id` (7), `model` (6), `identifiers` (116 — permutation-only, sorted at insert). **Device versioning justified.**
+
+**`hidden` is a static but meaningful signal.** 39 hidden entities, 0 changes across the window (no versioning needed). But 23/39 emit events — all 23 are `switch.*` shadow twins of a visible `light.*` entity on the same device (`switch_as_x` platform). The hidden switch emits `state_changed` at the same timestamp (within 100ms) as the visible light. **`hidden` is a real column** — without it, Blue sees doubled events (one per entity) with no way to know one is infrastructure.
+
+**One NUL byte in one device.** `3bd69e7693261595…` has `sw_version='1.0.5\x00'`. Sanitized at insert.
+
+**One entity removed.** `sensor.cuisine_presence_sensor_bh1750_illuminance` disappears after 2026-11-11. Its version has `valid_to = 2026-11-11 22:04:57`.
+
+**Two bulk changes during the window.** (1) 29 entities renamed on 2026-11-07 (`"Lumière - Garage energy"` → `"Energy"` — powercalc integration regenerating names). (2) 15 entities re-categorized on 2026-11-08 (`null` → `config` or `diagnostic` — HA reclassification). The only config changes the JSON diff caught.
+
+### 12.3 Data model
+
+```sql
+-- No versioning: 18 rows, stable
+CREATE TABLE registry_areas (
+    area_id  text PRIMARY KEY,
+    name     text NOT NULL
+);
+
+-- Versioned: firmware, manufacturer, model change
+CREATE TABLE registry_devices (
+    device_id      text NOT NULL,
+    valid_from     timestamptz NOT NULL,
+    valid_to       timestamptz,
+    name           text,
+    protocol       text,
+    manufacturer   text,
+    model          text,
+    model_id       text,
+    sw_version     text,
+    area_id        text,
+    via_device_id  text,
+    disabled       boolean,
+    identifiers    jsonb,
+    PRIMARY KEY (device_id, valid_from)
+);
+
+-- Versioned: name, entity_category change
+CREATE TABLE registry_entities (
+    entity_id         text NOT NULL,
+    valid_from        timestamptz NOT NULL,
+    valid_to          timestamptz,
+    device_id         text,
+    domain            text NOT NULL,
+    name              text,
+    platform          text,
+    device_class      text,
+    unit              text,
+    state_class       text,
+    entity_category   text,
+    area_id           text,
+    disabled          boolean,
+    hidden            boolean,
+    source            text NOT NULL,
+    PRIMARY KEY (entity_id, valid_from)
+);
+
+CREATE INDEX registry_entities_device ON registry_entities (device_id) WHERE device_id IS NOT NULL;
+CREATE INDEX registry_entities_area   ON registry_entities (area_id)   WHERE area_id   IS NOT NULL;
+```
+
+### 12.4 Why this data model
+
+**Why versioned?** Config changed during the window (see §12.2). A naive "current config" table would let Blue investigating a Nov 6 event see the Nov 8 config. The versioned design supports as-of queries without losing history.
+
+**Why `valid_from` / `valid_to` from `generated_at` (not folder name)?** The folder date is day-resolution; the actual snapshot time varies. `valid_from` = the `generated_at` of the first snapshot where the new value was observed; `valid_to` = the `generated_at` of the first snapshot where the value changed again. Adjacent versions meet exactly (no gaps, no overlaps).
+
+**Semantic caveat: `valid_from` is observation time, not change time.** The actual config change happened sometime between the last snapshot with the old value and the first snapshot with the new value. Blue's interpretation: *"as of the last observation ≤ T, this was the config"* — not *"the config changed exactly at `valid_from`"*. This is a resolution limit of day-granular snapshots, documented so Blue doesn't over-interpret.
+
+**Why `source`?** `null` values in `entity_category`, `area_id`, `device_id` are legitimately possible (963 active entities have `entity_category = null`). Without `source`, Blue can't distinguish *"this entity has no category"* from *"we never had JSON for this entity"*. `source='json'` → config is complete; nulls are meaningful. `source='inferred_from_events'` → config is partial; nulls mean unknown.
+
+**Why `hidden`?** 23/39 hidden entities are `switch_as_x` shadow twins. They emit duplicate `state_changed` at the same timestamps as their visible sibling. Without `hidden`, Blue either double-counts or deduplicates blindly. `hidden=true` → infrastructure, not primary signal.
+
+**Why `entity_category`?** `null` = primary control/measurement; `config` = tunable settings; `diagnostic` = HA internal (linkquality, uptime). Blue's detection surface depends on it — a `state_changed` on `sensor.foo_linkquality` has no security meaning; a `state_changed` on a `config` entity could be attack manipulation.
+
+**Why `platform`?** `mqtt`, `powercalc`, `switch_as_x`, `template`, `zwave_js`, etc. Tells Blue what kind of entity it is — a `powercalc` power sensor is derived from another entity's state; a `switch_as_x` light wraps a raw switch. Red's renderer uses this to select templates.
+
+**Why `via_device_id`?** Device graph edge (controller → devices). The Z-Wave controller has 30+ devices behind it. Blue's queries can filter by controller; Red's scenarios can target a controller to affect its subtree.
+
+**Why drop the other JSON fields?** Every other field fails the justification rule:
+- `unique_id` — 112 within-snapshot collisions; no query uses it
+- `original_name`, `entry_type`, `serial_number`, `connections` — HA internal, rarely populated
+- `state`, `attributes` — point-in-time snapshots; events are the source of truth for state
+- `own_area_id` — derived (own COALESCE device); storing both invites disagreement
+- `integrations` — redundant with entity `platform`
+- `model_id`, `hw_version` — covered by `model` and `sw_version`
+
+The rule (§3.3) applied: **a column exists because an agent tool filters on it, joins on it, or displays it.** Everything else is either the events table's job or dead weight.
+
+### 12.5 What the build produced
+
+| Metric | Value |
+|---|---|
+| Areas | 18 |
+| Devices (distinct) | 186 |
+| Device version rows | 309 |
+| Entities (distinct) | 3,419 |
+| Entity version rows | 3,929 |
+| — `source='json'` | 3,191 (3,133 base + 58 version bumps) |
+| — `source='inferred_from_events'` | 738 (286 pure + 452 pre-JSON edge cases) |
+| Multi-version entities | 483 (58 JSON changes + 452 edge cases − 27 overlap) |
+| NUL bytes stripped | 1 (device `3bd69e76…`, `sw_version`) |
+| Removed entities | 1 (`sensor.cuisine_presence_sensor_bh1750_illuminance`, `valid_to = 2026-11-11 22:04:57`) |
+
+**The 452 pre-JSON edge cases** are a new finding from the build: 14.4% of JSON entities emitted events *before* their first JSON appearance (entity created mid-day, snapshot taken that evening). The build prepends an `inferred_from_events` version at the first-event timestamp so that as-of queries at T < first_json_ts return the inferred (partial) config with `source='inferred_from_events'` — Blue knows the config is partial, not that the entity didn't exist.
+
+### 12.6 Verification
+
+`verify_registry.py` is a merge of 4 exploration scripts. One pass over JSONs + one streaming pass over events. Checks:
+
+| Check | What it verifies |
+|---|---|
+| V1 | JSON snapshot inventory per day |
+| V2 | Entity day-to-day diffs (by entity_id AND unique_id — rename detection) |
+| V2b | unique_id uniqueness across corpus |
+| V3 | Coverage: JSON union vs events union |
+| V4 | Silent entities — five hypotheses (disabled / hidden / entity_category / state / registry_updated) |
+| V5 | Entities in events but not in JSON |
+| V6 | entity_registry_updated schema |
+| V7 | Cross-check: JSON diffs vs registry_updated |
+| V8 | CSV peek |
+| D1 | Device field variation across days |
+| D2 | Devices added / removed |
+| H1 | `hidden` field variation |
+| H2 | `hidden` × events interaction (shadow twin detection) |
+
+All confirmed: no renames, silent=disabled, hidden=shadow-twin infrastructure, device fields vary, one NUL, one removal.
+
+### 12.7 As-of query pattern
+
+```sql
+-- Primary Blue query: config of entity X at time T
+SELECT entity_id, domain, platform, entity_category, area_id, disabled, hidden, source
+FROM registry_entities
+WHERE entity_id = 'select.sdb_haut_th_temperature_unit'
+  AND valid_from <= '2026-11-10 14:00+00'
+  AND (valid_to IS NULL OR valid_to > '2026-11-10 14:00+00');
+```
+
+Verified with `select.sdb_haut_th_temperature_unit` (one of the 15 `entity_category` changers on Nov 8):
+
+- **T = 2026-11-10 14:00** → `valid_from=2026-11-08 21:30:37`, `valid_to=NULL`, `entity_category='config'`
+- **T = 2026-11-06 14:00** → `valid_from=2026-10-18 21:00:05`, `valid_to=2026-11-08 21:30:37`, `entity_category=NULL`
+
+Boundary at `2026-11-08 21:30:37.209` = the Nov 8 snapshot's `generated_at`. One row per query, correct value for the time.
+
+### 12.8 Files and how to run
+
+```
+coding/
+├── shared/
+│   ├── registry/
+│   │   ├── verify_registry.py         # merged verification (V1-V8, D1-D2, H1-H2)
+│   │   ├── build_registry.py          # builder
+│   │   └── schema.sql        # schema (also inline in builder via CREATE IF NOT EXISTS)
+│   └── derived/
+│       └── build_template_tables.py   # next: entity_templates + template_samples
+├── docker-compose.yml
+├── .env
+└── store/
+    ├── schema.sql                      # Phase 1: events + templates tables
+    ├── compression.sql                 # Phase 1: compression policy
+    ├── load_events.py                  # Phase 1: loader
+    ├── verify_events.py                # Phase 1: column verification
+    └── inventory.py                    # Phase 1: event-type inventory + Drain3
+```
+
+---
+
+## 13. Next: rest of the shared model
+
+With the registry built, the remaining shared-model pieces follow a dependency order:
+
+**Batch 1 — Template tables (in progress)**
+- `entity_templates`: `entity_id → (template_id, frequency, count)`. Red's renderer resolves "which template for this entity" without runtime Drain3 matching.
+- `template_samples`: up to 20 real events per template. `sample_real(template_id, n)` becomes a millisecond lookup on compressed historical chunks — avoids the `template_id`-on-compressed-chunks scan flagged in §6.3.
+- Both derived from `events`. One builder script (`build_template_tables.py`).
+
+**Batch 2 — Behavioral baselines** (per-entity, from `events`)
+- `entity_activity`: total count, `first_seen`, `last_seen`, events/day, busiest hour/day
+- `entity_hourly_baseline`: 7×24 grid per entity — **zero-event hours must be present** so rates aren't computed only over active periods
+- `entity_state_distribution`: state value counts + share
+- `entity_interarrival`: median / p90 / p99 seconds between events
+
+**Batch 3 — Novelty tables** (from `events` + registry)
+- `novelty_service_calls`: `(domain, service)` counts
+- `novelty_users`: `user_id` counts
+- `novelty_origins`: `origin` counts (even though `origin` isn't a column — needed to detect a novel origin in payload)
+- `novelty_platforms`: from `registry_entities.platform`
+
+**Batch 4 — Entity cards**
+- `entity_cards`: JSONB assembled per entity from registry + baselines + novelty. One blob per entity — read whole, not filtered.
+
+**Batch 5 — Graph layers**
+- `causal_edges` (event-level, ~20,409 edges) + `causal_entity_edges` (collapsed by entity pair)
+- `lag_edges` (time-shifted null model — ratio-based v1)
+- `routine_edges` (area-level sequences — now doable with areas)
+
+**Batch 6 — ML models infrastructure**
+- `ml_models` table (schema, empty) — populated by Phase 3
+
+**Phase 3 — learned models** (registered in `ml_models`)
+- KDE density estimator — surprisal for stealth levels
+- Hawkes lag model — upgrade of ratio-based lag
+- Sequence transformer — Blue's perplexity detection
+- State forecaster — Blue's continuous-state signal
+- State value sampler / diffusion — Red's realistic generation
+- Attack pattern library — Red's scenario suggestions
+- Graph embeddings — Blue's structural anomaly detection
+
+The deterministic core (batches 1–5) is what Phase 2 builds. The learned models (batch 6 + Phase 3) sit on top and are what gives the system detection capability beyond heuristics.
+
+---
+
+*End of Phase 2 addition.*
